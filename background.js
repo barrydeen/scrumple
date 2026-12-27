@@ -96,6 +96,43 @@ const DEFAULT_STATE = {
   connectedOrigins: [],
 };
 
+const MIN_PASSPHRASE_LENGTH = 8;
+const AUTO_LOCK_ALARM = 'scrumple-auto-lock';
+const RPC_COOKIE_MASK = '••••••••';
+const SQISIGN_SK_LEN = 270;
+
+function assertPassphraseStrength(passphrase, label = 'Passphrase') {
+  const pass = String(passphrase ?? '');
+  if (pass.length < MIN_PASSPHRASE_LENGTH) {
+    throw new Error(`${label} must be at least ${MIN_PASSPHRASE_LENGTH} characters`);
+  }
+  if (new Set(pass).size < 3) {
+    throw new Error(`${label} is too repetitive — use a less predictable passphrase`);
+  }
+}
+
+function ensureAutoLockAlarm() {
+  try {
+    chrome.alarms?.create(AUTO_LOCK_ALARM, { periodInMinutes: 1 });
+  } catch {
+    // alarms unavailable in some test environments
+  }
+}
+
+function clearAutoLockAlarm() {
+  try {
+    chrome.alarms?.clear(AUTO_LOCK_ALARM);
+  } catch {
+    // ignore
+  }
+}
+
+try {
+  chrome.storage?.session?.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' })?.catch?.(() => {});
+} catch {
+  // ignore unsupported session access-level API
+}
+
 // Ephemeral in-memory secret while unlocked (persisted only in chrome.storage.session for SW sleep)
 let unlockedSecretKey = null; // Uint8Array
 let unlockedMasterSeedHex = null; // string (used for SIP-0002 eCash HD derivation & encrypted slot key)
@@ -241,7 +278,9 @@ async function persistUnlockedSession() {
       unlockedMasterSeedHex: unlockedMasterSeedHex || '',
       lastActivityAt,
     });
+    ensureAutoLockAlarm();
   } else {
+    clearAutoLockAlarm();
     await chrome.storage.session.remove([
       'unlockedSecretKeyHex',
       'unlockedMasterSeedHex',
@@ -274,13 +313,15 @@ async function lockInMemory() {
   unlockedMasterSeedHex = null;
   lastActivityAt = 0;
   ecashWalletCache.clear();
+  clearAutoLockAlarm();
   await persistUnlockedSession();
 }
 
 async function checkAutoLock() {
   if (!unlockedSecretKey) return;
   const state = await getState();
-  const mins = Number(state.autoLockMinutes ?? 15);
+  const rawMins = Number(state.autoLockMinutes ?? 15);
+  const mins = Number.isFinite(rawMins) ? rawMins : 15;
   if (mins > 0 && lastActivityAt > 0 && Date.now() - lastActivityAt > mins * 60_000) {
     await lockInMemory();
   }
@@ -292,7 +333,22 @@ function touchActivity() {
     if (chrome.storage?.session) {
       chrome.storage.session.set({ lastActivityAt }).catch(() => {});
     }
+    ensureAutoLockAlarm();
   }
+}
+
+if (chrome.alarms?.onAlarm) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name !== AUTO_LOCK_ALARM) return;
+    (async () => {
+      try {
+        await hydrateUnlockedSession();
+        await checkAutoLock();
+      } catch (err) {
+        console.error('[scrumple background] auto-lock alarm', err);
+      }
+    })();
+  });
 }
 
 function normalizeNetworkConfigs(raw, fallbackNetwork, legacy) {
@@ -339,9 +395,34 @@ async function getState() {
   };
 }
 
+function maskRpcCookie(value) {
+  return typeof value === 'string' && value.length > 0 ? RPC_COOKIE_MASK : '';
+}
+
 function sanitizeStateForUi(state) {
-  const { encryptedVault, ...rest } = state;
-  return rest;
+  const networkConfigs = {};
+  for (const net of VALID_NETWORKS) {
+    const cfg = state.networkConfigs?.[net] || defaultNetworkConfig(net);
+    networkConfigs[net] = {
+      rpcUrl: cfg.rpcUrl || '',
+      rpcCookie: maskRpcCookie(cfg.rpcCookie),
+      vaultAddress: cfg.vaultAddress || '',
+      vaultDescriptor: cfg.vaultDescriptor || null,
+    };
+  }
+  return {
+    network: state.network,
+    address: state.address || '',
+    publicKeyHex: state.publicKeyHex || '',
+    addrHashHex: state.addrHashHex || '',
+    vaultAddress: state.vaultAddress || '',
+    vaultDescriptor: state.vaultDescriptor || null,
+    rpcUrl: state.rpcUrl || '',
+    rpcCookie: maskRpcCookie(state.rpcCookie),
+    networkConfigs,
+    autoLockMinutes: state.autoLockMinutes ?? 15,
+    connectedOrigins: Array.isArray(state.connectedOrigins) ? [...state.connectedOrigins] : [],
+  };
 }
 
 async function deriveByoeEntropyHex(byoeMode, byoeInput) {
@@ -349,23 +430,44 @@ async function deriveByoeEntropyHex(byoeMode, byoeInput) {
   const raw = String(byoeInput ?? '').trim();
   let normalized = '';
   if (mode === 0) {
-    normalized = raw.replace(/[^1-6]/g, '');
+    normalized = raw.replace(/\s+/g, '');
+    if (!/^[1-6]+$/.test(normalized)) {
+      throw new Error('Dice entropy may only contain digits 1–6');
+    }
     if (normalized.length < 50) {
       throw new Error('Dice entropy requires at least 50 rolls (digits 1–6)');
     }
+    if (new Set(normalized).size < 3) {
+      throw new Error('Dice entropy is too repetitive — use at least 3 distinct faces');
+    }
   } else if (mode === 1) {
-    normalized = raw.toUpperCase().replace(/[^HT]/g, '');
+    normalized = raw.replace(/\s+/g, '').toUpperCase();
+    if (!/^[HT]+$/.test(normalized)) {
+      throw new Error('Coin entropy may only contain H and T');
+    }
     if (normalized.length < 128) {
       throw new Error('Coin flip entropy requires at least 128 flips (H/T)');
+    }
+    const heads = (normalized.match(/H/g) || []).length;
+    const tails = normalized.length - heads;
+    if (heads < 16 || tails < 16) {
+      throw new Error('Coin entropy is too biased — use a balanced mix of H and T');
     }
   } else if (mode === 2) {
     normalized = raw.replace(/\s+/g, '').toLowerCase();
     if (!/^[0-9a-f]+$/.test(normalized) || normalized.length < 64) {
       throw new Error('Hex entropy requires at least 64 hex characters (0–9, a–f)');
     }
+    if (new Set(normalized).size < 8) {
+      throw new Error('Hex entropy is too repetitive — use at least 8 distinct hex characters');
+    }
   } else if (mode === 3) {
-    if (raw.length < 32) {
-      throw new Error('Custom entropy text requires at least 32 characters');
+    if (raw.length < 48) {
+      throw new Error('Custom entropy text requires at least 48 characters');
+    }
+    const nonSpace = raw.replace(/\s+/g, '');
+    if (new Set(nonSpace).size < 12) {
+      throw new Error('Custom entropy text is too repetitive — use at least 12 distinct characters');
     }
     normalized = raw;
   } else {
@@ -524,9 +626,7 @@ async function broadcastEvent(event, payload) {
 }
 
 async function buildAndStoreVault({ mnemonic, passphrase, network }) {
-  if (!passphrase || passphrase.length < 4) {
-    throw new Error('Passphrase must be at least 4 characters');
-  }
+  assertPassphraseStrength(passphrase, 'Passphrase');
   const { masterSeedHex } = await mnemonicToSeed(mnemonic);
   const kp = await deriveHdKey(masterSeedHex, 0);
 
@@ -534,6 +634,7 @@ async function buildAndStoreVault({ mnemonic, passphrase, network }) {
   const plainJson = JSON.stringify({
     mnemonic: mnemonic.trim(),
     secretKeyHex: kp.secretKeyHex,
+    masterSeedHex,
   });
   const encryptedVault = await encryptWalletEnvelope(plainJson, passphrase);
 
@@ -1066,9 +1167,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg?.type === 'popup_importWalletJson') {
         const state = await getState();
         const network = VALID_NETWORKS.includes(msg.network) ? msg.network : state.network;
-        if (!msg.newPassphrase || msg.newPassphrase.length < 4) {
-          throw new Error('New vault passphrase must be at least 4 characters');
-        }
+        assertPassphraseStrength(msg.newPassphrase, 'New vault passphrase');
         let envelope;
         try {
           envelope = JSON.parse(msg.walletJsonText || '');
@@ -1097,8 +1196,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!/^[0-9a-fA-F]+$/.test(key0.pubkey_hex) || key0.pubkey_hex.length !== SQISIGN_PK_LEN * 2) {
           throw new Error('wallet.json pubkey_hex must be 83 bytes (166 hex chars)');
         }
-        if (!/^[0-9a-fA-F]+$/.test(key0.secret_key_hex) || key0.secret_key_hex.length < 32) {
-          throw new Error('wallet.json secret_key_hex is invalid');
+        if (
+          !/^[0-9a-fA-F]+$/.test(key0.secret_key_hex) ||
+          key0.secret_key_hex.length !== SQISIGN_SK_LEN * 2
+        ) {
+          throw new Error(`wallet.json secret_key_hex must be ${SQISIGN_SK_LEN} bytes (${SQISIGN_SK_LEN * 2} hex chars)`);
         }
 
         const derivedHashHex = await addressHashFromPubkey(key0.pubkey_hex);
@@ -1108,18 +1210,40 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const addrHashHex = derivedHashHex;
 
         let mnemonic = '';
-        let masterSeedHex = walletObj.master_seed_hex || null;
-        if (walletObj.mnemonic_entropy_hex && walletObj.mnemonic_entropy_hex.length === 64) {
+        let computedMasterSeedHex = null;
+        if (walletObj.mnemonic_entropy_hex !== undefined && walletObj.mnemonic_entropy_hex !== null) {
+          if (
+            typeof walletObj.mnemonic_entropy_hex !== 'string' ||
+            !/^[0-9a-fA-F]{64}$/.test(walletObj.mnemonic_entropy_hex)
+          ) {
+            throw new Error('wallet.json mnemonic_entropy_hex must be 32 bytes (64 hex chars)');
+          }
           mnemonic = await entropyToMnemonic(walletObj.mnemonic_entropy_hex);
-          if (!masterSeedHex) {
-            masterSeedHex = (await mnemonicToSeed(mnemonic)).masterSeedHex;
+          computedMasterSeedHex = (await mnemonicToSeed(mnemonic)).masterSeedHex;
+        }
+        let providedMasterSeedHex = null;
+        if (walletObj.master_seed_hex !== undefined && walletObj.master_seed_hex !== null) {
+          if (
+            typeof walletObj.master_seed_hex !== 'string' ||
+            !/^[0-9a-fA-F]{128}$/.test(walletObj.master_seed_hex)
+          ) {
+            throw new Error('wallet.json master_seed_hex must be 64 bytes (128 hex chars)');
+          }
+          providedMasterSeedHex = walletObj.master_seed_hex.toLowerCase();
+          if (
+            computedMasterSeedHex &&
+            computedMasterSeedHex.toLowerCase() !== providedMasterSeedHex
+          ) {
+            throw new Error('wallet.json master_seed_hex does not match its mnemonic');
           }
         }
+        const masterSeedHex = computedMasterSeedHex || providedMasterSeedHex || null;
 
         const address = await formatAddressBech32m(network, 1, addrHashHex);
         const plainJson = JSON.stringify({
           mnemonic,
-          secretKeyHex: key0.secret_key_hex,
+          secretKeyHex: key0.secret_key_hex.toLowerCase(),
+          masterSeedHex: masterSeedHex || '',
         });
         const encryptedVault = await encryptWalletEnvelope(plainJson, msg.newPassphrase);
 
@@ -1160,15 +1284,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const state = await getState();
         if (!state.encryptedVault) throw new Error('No vault found');
         const pass = String(msg.passphrase || '');
-        if (pass.length < 4) throw new Error('Enter your vault passphrase (at least 4 characters)');
+        if (!pass) throw new Error('Enter your vault passphrase');
         const plainVaultStr = await decryptWalletEnvelope(state.encryptedVault, pass);
         const payload = JSON.parse(plainVaultStr);
         let entropyHex;
-        let masterSeedHex;
+        let masterSeedHex =
+          typeof payload.masterSeedHex === 'string' &&
+          /^[0-9a-fA-F]{128}$/.test(payload.masterSeedHex)
+            ? payload.masterSeedHex.toLowerCase()
+            : undefined;
         if (payload.mnemonic) {
           const seed = await mnemonicToSeed(payload.mnemonic);
           entropyHex = seed.entropyHex;
           masterSeedHex = seed.masterSeedHex;
+        }
+        if (
+          typeof payload.secretKeyHex !== 'string' ||
+          !/^[0-9a-fA-F]+$/.test(payload.secretKeyHex) ||
+          payload.secretKeyHex.length !== SQISIGN_SK_LEN * 2
+        ) {
+          throw new Error('Stored vault has an invalid secret key');
         }
         const exportObj = {
           ...(masterSeedHex ? { master_seed_hex: masterSeedHex } : {}),
@@ -1202,10 +1337,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (!state.encryptedVault) throw new Error('No vault found');
         const plainJson = await decryptWalletEnvelope(state.encryptedVault, msg.passphrase || '');
         const payload = JSON.parse(plainJson);
+        if (
+          typeof payload.secretKeyHex !== 'string' ||
+          !/^[0-9a-fA-F]+$/.test(payload.secretKeyHex) ||
+          payload.secretKeyHex.length !== SQISIGN_SK_LEN * 2
+        ) {
+          throw new Error('Vault secret key is invalid or corrupt');
+        }
         unlockedSecretKey = hexToBytes(payload.secretKeyHex);
-        unlockedMasterSeedHex = payload.mnemonic
-          ? (await mnemonicToSeed(payload.mnemonic)).masterSeedHex
-          : null;
+        if (
+          typeof payload.masterSeedHex === 'string' &&
+          /^[0-9a-fA-F]{128}$/.test(payload.masterSeedHex)
+        ) {
+          unlockedMasterSeedHex = payload.masterSeedHex.toLowerCase();
+        } else if (payload.mnemonic) {
+          unlockedMasterSeedHex = (await mnemonicToSeed(payload.mnemonic)).masterSeedHex;
+        } else {
+          unlockedMasterSeedHex = null;
+        }
         lastActivityAt = Date.now();
         ecashWalletCache.clear();
         await persistUnlockedSession();
@@ -1220,7 +1369,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       if (msg?.type === 'popup_setAutoLock') {
-        const mins = Math.max(0, Number(msg.autoLockMinutes ?? 15));
+        const rawMins = Number(msg.autoLockMinutes ?? 15);
+        if (!Number.isFinite(rawMins) || rawMins < 0) {
+          throw new Error('Invalid auto-lock timer');
+        }
+        const mins = Math.min(Math.floor(rawMins), 7 * 24 * 60);
         await chrome.storage.local.set({ autoLockMinutes: mins });
         touchActivity();
         sendResponse({ ok: true, autoLockMinutes: mins });
@@ -1670,7 +1823,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const current = await getState();
         const targetNet = VALID_NETWORKS.includes(msg.network) ? msg.network : current.network;
         const rpcUrl = validateRpcUrl(msg.rpcUrl);
-        const rpcCookie = (msg.rpcCookie || '').trim();
+        const existingCookie = current.networkConfigs[targetNet]?.rpcCookie || '';
+        const rpcCookie =
+          msg.rpcCookie === RPC_COOKIE_MASK || msg.rpcCookie === undefined
+            ? existingCookie
+            : String(msg.rpcCookie || '').trim();
         const prevUrl = current.networkConfigs[targetNet]?.rpcUrl || '';
         if (prevUrl !== rpcUrl) {
           pendingSpentByNetwork.delete(targetNet);

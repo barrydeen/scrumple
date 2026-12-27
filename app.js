@@ -197,7 +197,7 @@ const BYOE_PLACEHOLDERS = {
   '0': 'e.g. 1642531624512346... (1-6 only)',
   '1': 'e.g. HTTHTHHTTHHT... (H/T only)',
   '2': 'e.g. 64+ hex characters (0-9, a-f)',
-  '3': 'e.g. any high-entropy custom text',
+  '3': 'e.g. any high-entropy custom text (min 48 chars)',
 };
 
 function sanitizeByoeInput(mode, val) {
